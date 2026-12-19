@@ -338,7 +338,7 @@ func (ss *session) login(ctx context.Context, m yssd.Message) ([]byte, error) {
 	}
 	ss.profile, ss.loggedIn = l.ProfileID, true
 	ss.log = ss.log.With(slog.Uint64("profile", uint64(l.ProfileID)))
-	ss.log.InfoContext(ctx, "login", slog.Uint64("field1", uint64(l.Field1)))
+	ss.log.InfoContext(ctx, "login", slog.Uint64("field1", uint64(l.TitleID)))
 	return yssd.LoginOK(srv.cfg.LoginValue), nil
 }
 

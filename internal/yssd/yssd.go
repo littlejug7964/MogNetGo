@@ -124,7 +124,7 @@ func (m Message) Field0() (uint32, error) { return word(m.Body, 0) }
 // Login is a decoded 0xD3 (builder 0x21476f4).
 type Login struct {
 	Field0    uint32 // always 0 so far
-	Field1    uint32 // 1004 so far: set next to the server hostname ([0x219b6b8]); not a port
+	TitleID   uint32 // identifies the game and region: 1004 is FF3 USA
 	ProfileID uint32 // the player's GameSpy profile id
 	Token     string // NAS service-location token
 }
@@ -136,7 +136,7 @@ func ParseLogin(body []byte) (Login, error) {
 	if l.Field0, err = word(body, 0); err != nil {
 		return l, err
 	}
-	if l.Field1, err = word(body, 1); err != nil {
+	if l.TitleID, err = word(body, 1); err != nil {
 		return l, err
 	}
 	if l.ProfileID, err = word(body, 2); err != nil {
@@ -158,7 +158,7 @@ func ParseLogin(body []byte) (Login, error) {
 
 // EncodeLogin builds a login (for tests and tools).
 func EncodeLogin(l Login) []byte {
-	body := append(Words(l.Field0, l.Field1, l.ProfileID), l.Token...)
+	body := append(Words(l.Field0, l.TitleID, l.ProfileID), l.Token...)
 	return Encode(TypeLogin, append(body, 0))
 }
 

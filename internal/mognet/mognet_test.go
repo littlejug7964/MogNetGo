@@ -225,7 +225,7 @@ func TestSendLetter(t *testing.T) {
 }
 
 func TestSessionRules(t *testing.T) {
-	login := yssd.EncodeLogin(yssd.Login{Field1: 1004, ProfileID: 7, Token: "t"})
+	login := yssd.EncodeLogin(yssd.Login{TitleID: 1004, ProfileID: 7, Token: "t"})
 	check := yssd.Encode(yssd.TypeCheckMail, yssd.Words(1))
 	unknown := yssd.Encode(0xEE, yssd.Words(1))
 

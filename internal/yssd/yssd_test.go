@@ -50,7 +50,7 @@ func TestGoldenReceiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if login.Field1 != 1004 || login.ProfileID != 572 || len(login.Token) != 48 {
+	if login.TitleID != 1004 || login.ProfileID != 572 || len(login.Token) != 48 {
 		t.Errorf("login %+v", login)
 	}
 	for _, m := range ds[1:] {
@@ -126,7 +126,7 @@ func TestRead(t *testing.T) {
 }
 
 func TestParsers(t *testing.T) {
-	login := EncodeLogin(Login{Field1: 1004, ProfileID: 9, Token: "tok"})
+	login := EncodeLogin(Login{TitleID: 1004, ProfileID: 9, Token: "tok"})
 	m, err := Read(bytes.NewReader(login))
 	if err != nil {
 		t.Fatal(err)
