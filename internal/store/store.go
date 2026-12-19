@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/littlejug7964/mognetgo/internal/letter"
+	"github.com/littlejug7964/mognetgo/internal/title"
 )
 
 // DSN returns a modernc.org/sqlite DSN for path with the pragmas every
@@ -128,21 +129,23 @@ func (s *Store) SeePlayer(ctx context.Context, profileID, titleID uint32, addr s
 	return nil
 }
 
-// Pending counts a player's undelivered, visible letters.
-func (s *Store) Pending(ctx context.Context, profileID uint32) (int, error) {
+// Pending counts the undelivered, visible letters in one of a player's
+// mailboxes.
+func (s *Store) Pending(ctx context.Context, game title.Game, box, profileID uint32) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM letters
-		WHERE recipient_id = ? AND delivered_at IS NULL AND hidden = 0`, profileID).Scan(&n)
+		WHERE game = ? AND recipient_id = ? AND box = ? AND delivered_at IS NULL AND hidden = 0`,
+		game, profileID, box).Scan(&n)
 	if err != nil {
-		return 0, fmt.Errorf("count letters for %d: %w", profileID, err)
+		return 0, fmt.Errorf("count %s box %d letters for %d: %w", game, box, profileID, err)
 	}
 	return n, nil
 }
 
-// Take returns the oldest undelivered, visible letter and marks it
-// delivered.
-func (s *Store) Take(ctx context.Context, profileID uint32) ([]byte, bool, error) {
+// Take returns the oldest undelivered, visible letter in one of a player's
+// mailboxes and marks it delivered.
+func (s *Store) Take(ctx context.Context, game title.Game, box, profileID uint32) ([]byte, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("begin take: %w", err)
@@ -157,13 +160,13 @@ func (s *Store) Take(ctx context.Context, profileID uint32) ([]byte, bool, error
 	)
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, payload FROM letters
-		WHERE recipient_id = ? AND delivered_at IS NULL AND hidden = 0
-		ORDER BY id LIMIT 1`, profileID).Scan(&id, &payload)
+		WHERE game = ? AND recipient_id = ? AND box = ? AND delivered_at IS NULL AND hidden = 0
+		ORDER BY id LIMIT 1`, game, profileID, box).Scan(&id, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("select letter for %d: %w", profileID, err)
+		return nil, false, fmt.Errorf("select %s box %d letter for %d: %w", game, box, profileID, err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE letters SET delivered_at = ? WHERE id = ?`, s.timestamp(), id); err != nil {
 		return nil, false, fmt.Errorf("mark letter %d delivered: %w", id, err)
@@ -174,16 +177,20 @@ func (s *Store) Take(ctx context.Context, profileID uint32) ([]byte, bool, error
 	return payload, true, nil
 }
 
-// Post queues a letter.
-func (s *Store) Post(ctx context.Context, from, to uint32, payload []byte) error {
-	l, err := letter.Decode(payload)
-	if err != nil {
-		return fmt.Errorf("decode letter: %w", err)
+// Post queues a letter in a mailbox of the recipient. Only FF3 letters are
+// decoded; other payloads are stored as they are.
+func (s *Store) Post(ctx context.Context, game title.Game, box, from, to uint32, payload []byte) error {
+	var l letter.Letter
+	if game == title.FF3 {
+		var err error
+		if l, err = letter.Decode(payload); err != nil {
+			return fmt.Errorf("decode letter: %w", err)
+		}
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO letters (sender_id, recipient_id, kind, sender_name, body_text, payload, uploaded_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		from, to, l.Kind, l.Name, l.Text, payload, s.timestamp())
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO letters (game, box, sender_id, recipient_id, kind, sender_name, body_text, payload, uploaded_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		game, box, from, to, l.Kind, l.Name, l.Text, payload, s.timestamp())
 	if err != nil {
 		return fmt.Errorf("insert letter %d -> %d: %w", from, to, err)
 	}

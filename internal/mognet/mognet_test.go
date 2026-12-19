@@ -15,51 +15,64 @@ import (
 	"testing"
 	"time"
 
+	"github.com/littlejug7964/mognetgo/internal/title"
 	"github.com/littlejug7964/mognetgo/internal/yssd"
 
 	"github.com/littlejug7964/v3courier/pkg/sslv3"
 )
 
+// mailbox names one of a player's mailboxes.
+type mailbox struct {
+	game    title.Game
+	box, id uint32
+}
+
+// ff3 is the FF3 mailbox of a player.
+func ff3(id uint32) mailbox { return mailbox{title.FF3, 1, id} }
+
 // fakeMail is an in-memory Mail and Players.
 type fakeMail struct {
 	mu     sync.Mutex
-	queues map[uint32][][]byte
+	queues map[mailbox][][]byte
 	posts  []post
 	seen   map[uint32]string
 	titles map[uint32]uint32
 }
 
 type post struct {
-	from, to uint32
-	letter   []byte
+	to     mailbox
+	from   uint32
+	letter []byte
 }
 
 func newFakeMail() *fakeMail {
-	return &fakeMail{queues: map[uint32][][]byte{}, seen: map[uint32]string{}, titles: map[uint32]uint32{}}
+	return &fakeMail{queues: map[mailbox][][]byte{}, seen: map[uint32]string{}, titles: map[uint32]uint32{}}
 }
 
-func (f *fakeMail) Pending(_ context.Context, id uint32) (int, error) {
+func (f *fakeMail) Pending(_ context.Context, game title.Game, box, id uint32) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.queues[id]), nil
+	return len(f.queues[mailbox{game, box, id}]), nil
 }
 
-func (f *fakeMail) Take(_ context.Context, id uint32) ([]byte, bool, error) {
+func (f *fakeMail) Take(_ context.Context, game title.Game, box, id uint32) ([]byte, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	q := f.queues[id]
+	mb := mailbox{game, box, id}
+	q := f.queues[mb]
 	if len(q) == 0 {
 		return nil, false, nil
 	}
-	f.queues[id] = q[1:]
+	f.queues[mb] = q[1:]
 	return q[0], true, nil
 }
 
-func (f *fakeMail) Post(_ context.Context, from, to uint32, l []byte) error {
+func (f *fakeMail) Post(_ context.Context, game title.Game, box, from, to uint32, l []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.posts = append(f.posts, post{from, to, append([]byte(nil), l...)})
-	f.queues[to] = append(f.queues[to], append([]byte(nil), l...))
+	mb := mailbox{game, box, to}
+	f.posts = append(f.posts, post{mb, from, append([]byte(nil), l...)})
+	f.queues[mb] = append(f.queues[mb], append([]byte(nil), l...))
 	return nil
 }
 
@@ -181,7 +194,7 @@ func TestReplayReceiveSession(t *testing.T) {
 	requests := readCapture(t, "receive_ds.bin")
 	replies := readCapture(t, "receive_srv.bin")
 	mail := newFakeMail()
-	mail.queues[572] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
+	mail.queues[ff3(572)] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
 
 	c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
 	for i, req := range requests {
@@ -191,7 +204,7 @@ func TestReplayReceiveSession(t *testing.T) {
 			t.Errorf("reply %d to %#x:\n got % x\nwant % x", i, req.Type, got, want)
 		}
 	}
-	if n, err := mail.Pending(context.Background(), 572); err != nil || n != 0 {
+	if n, err := mail.Pending(context.Background(), title.FF3, 1, 572); err != nil || n != 0 {
 		t.Errorf("%d letters left, %v", n, err)
 	}
 }
@@ -218,7 +231,7 @@ func TestSendLetter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mail.posts) != 1 || mail.posts[0].from != 572 || mail.posts[0].to != 573 || !bytes.Equal(mail.posts[0].letter, upload.Letter) {
+	if len(mail.posts) != 1 || mail.posts[0].from != 572 || mail.posts[0].to != ff3(573) || !bytes.Equal(mail.posts[0].letter, upload.Letter) {
 		t.Errorf("posts %+v", mail.posts)
 	}
 	if !bytes.Contains(mail.posts[0].letter, []byte("POOPIE")) {
@@ -285,7 +298,7 @@ func TestSessionRules(t *testing.T) {
 	t.Run("MaxPending caps the count", func(t *testing.T) {
 		mail := newFakeMail()
 		for range 9 {
-			mail.queues[7] = append(mail.queues[7], []byte("x"))
+			mail.queues[ff3(7)] = append(mail.queues[ff3(7)], []byte("x"))
 		}
 		c := dial(t, start(t, Config{MaxPending: 5}, mail, nil))
 		c.roundTrip(login)
@@ -349,7 +362,7 @@ func TestOverSSL(t *testing.T) {
 	requests := readCapture(t, "receive_ds.bin")
 	replies := readCapture(t, "receive_srv.bin")
 	mail := newFakeMail()
-	mail.queues[572] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
+	mail.queues[ff3(572)] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
 	addr := startOn(t, Config{LoginValue: 1}, mail, nil, &sslv3.Config{Certificates: [][]byte{[]byte("cert")}, PrivateKey: key})
 
 	t.Run("client with the wrong key is refused", func(t *testing.T) {
@@ -374,4 +387,57 @@ func TestOverSSL(t *testing.T) {
 			t.Error("no hint for ErrKeysDiffer")
 		}
 	})
+}
+
+func TestMailboxes(t *testing.T) {
+	login := func(titleID, id uint32) []byte {
+		return yssd.EncodeLogin(yssd.Login{TitleID: titleID, ProfileID: id, Token: "t"})
+	}
+	item := bytes.Repeat([]byte{0xAB}, 0x20) // too short to be an FF3 letter
+	mail := newFakeMail()
+	addr := start(t, Config{LoginValue: 1}, mail, nil)
+
+	sender := dial(t, addr)
+	sender.roundTrip(login(1015, 7))
+	steps := []struct {
+		name      string
+		req, want []byte
+	}{
+		{"upload to box 2", yssd.Encode(yssd.TypeUploadLetter, append(yssd.Words(2, uint32(len(item))), item...)), yssd.OK(uint32(len(item)))},
+		{"address in box 2", yssd.Encode(yssd.TypeAddress, yssd.Words(2, 8)), yssd.OK(0)},
+		{"address in box 3 keeps box 2", yssd.Encode(yssd.TypeAddress, yssd.Words(3, 9)), yssd.OK(0)},
+	}
+	for _, s := range steps {
+		if got := sender.roundTrip(s.req); !bytes.Equal(got, s.want) {
+			t.Errorf("%s: got % x want % x", s.name, got, s.want)
+		}
+	}
+
+	tests := []struct {
+		name    string
+		titleID uint32
+		id, box uint32
+		want    uint32
+	}{
+		{"recipient's Ring of Fates box 2", 1016, 8, 2, 1},
+		{"recipient's other box", 1016, 8, 1, 0},
+		{"recipient in FF3", 1004, 8, 2, 0},
+		{"second recipient, box 2", 1006, 9, 2, 1},
+		{"second recipient, box 3", 1006, 9, 3, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := dial(t, addr)
+			c.roundTrip(login(tt.titleID, tt.id))
+			if got := c.roundTrip(yssd.Encode(yssd.TypeCheckMail, yssd.Words(tt.box))); !bytes.Equal(got, yssd.OK(tt.want)) {
+				t.Errorf("got % x want % x", got, yssd.OK(tt.want))
+			}
+		})
+	}
+
+	c := dial(t, addr)
+	c.roundTrip(login(1016, 8))
+	if got := c.roundTrip(yssd.Encode(yssd.TypeGetLetter, yssd.Words(2))); !bytes.Equal(got, yssd.LetterData(item)) {
+		t.Errorf("get: got % x", got)
+	}
 }

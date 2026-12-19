@@ -32,14 +32,16 @@ import (
 	"github.com/littlejug7964/v3courier/pkg/sslv3"
 )
 
-// Mail stores and delivers letters.
+// Mail stores and delivers letters. Each player has mailboxes per game,
+// numbered as in the requests.
 type Mail interface {
-	// Pending counts undelivered letters for a player.
-	Pending(ctx context.Context, profileID uint32) (int, error)
-	// Take returns the oldest undelivered letter and marks it delivered.
-	Take(ctx context.Context, profileID uint32) ([]byte, bool, error)
-	// Post queues a letter.
-	Post(ctx context.Context, from, to uint32, letter []byte) error
+	// Pending counts undelivered letters in a mailbox.
+	Pending(ctx context.Context, game title.Game, box, profileID uint32) (int, error)
+	// Take returns the oldest undelivered letter in a mailbox and marks it
+	// delivered.
+	Take(ctx context.Context, game title.Game, box, profileID uint32) ([]byte, bool, error)
+	// Post queues a letter in a mailbox of the recipient.
+	Post(ctx context.Context, game title.Game, box, from, to uint32, letter []byte) error
 }
 
 // Players records logins.
@@ -160,7 +162,13 @@ type session struct {
 	profile  uint32
 	title    title.Entry
 	loggedIn bool
-	upload   []byte // uploaded with 0xCD, waiting for 0xD0
+	upload   *upload // uploaded with 0xCD, waiting for 0xD0
+}
+
+// upload is a letter the DS has sent but not yet addressed.
+type upload struct {
+	box    uint32
+	letter []byte
 }
 
 func (s *Server) session(ctx context.Context, conn net.Conn) {
@@ -210,7 +218,7 @@ func (s *Server) session(ctx context.Context, conn net.Conn) {
 		ss.log.WarnContext(ctx, "session ended", slog.Any("err", err))
 	}
 	if ss.upload != nil {
-		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Uint64("profile", uint64(ss.profile)))
+		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Uint64("profile", uint64(ss.profile)), slog.Uint64("box", uint64(ss.upload.box)))
 	}
 }
 
@@ -255,29 +263,37 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 
 	switch m.Type {
 	case yssd.TypeCheckMail:
-		n, err := srv.mail.Pending(ctx, ss.profile)
+		box, err := m.Box()
+		if err != nil {
+			return nil, fmt.Errorf("check mail: %w", err)
+		}
+		n, err := srv.mail.Pending(ctx, ss.title.Game, box, ss.profile)
 		if err != nil {
 			return nil, fmt.Errorf("count letters: %w", err)
 		}
 		if srv.cfg.MaxPending > 0 {
 			n = min(n, srv.cfg.MaxPending)
 		}
-		log.DebugContext(ctx, "check mail", slog.Int("waiting", n))
+		log.DebugContext(ctx, "check mail", slog.Uint64("box", uint64(box)), slog.Int("waiting", n))
 		return yssd.OK(uint32(n)), nil
 
 	case yssd.TypeNextLetter:
 		return yssd.OK(0), nil
 
 	case yssd.TypeGetLetter:
-		l, ok, err := srv.mail.Take(ctx, ss.profile)
+		box, err := m.Box()
+		if err != nil {
+			return nil, fmt.Errorf("get letter: %w", err)
+		}
+		l, ok, err := srv.mail.Take(ctx, ss.title.Game, box, ss.profile)
 		if err != nil {
 			return nil, fmt.Errorf("take letter: %w", err)
 		}
 		if !ok {
-			log.InfoContext(ctx, "letter requested but none queued")
+			log.InfoContext(ctx, "letter requested but none queued", slog.Uint64("box", uint64(box)))
 			return yssd.LetterData(nil), nil
 		}
-		log.InfoContext(ctx, "letter delivered", letterAttrs(l)...)
+		log.InfoContext(ctx, "letter delivered", ss.letterAttrs(box, l)...)
 		return yssd.LetterData(l), nil
 
 	case yssd.TypeUploadLetter:
@@ -285,8 +301,8 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("upload: %w", err)
 		}
-		ss.upload = append([]byte(nil), up.Letter...)
-		log.DebugContext(ctx, "letter uploaded", letterAttrs(ss.upload)...)
+		ss.upload = &upload{box: up.Box, letter: append([]byte(nil), up.Letter...)}
+		log.DebugContext(ctx, "letter uploaded", ss.letterAttrs(up.Box, up.Letter)...)
 		return yssd.OK(up.Size), nil
 
 	case yssd.TypeResolve:
@@ -307,10 +323,15 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 			log.WarnContext(ctx, "letter addressed with nothing uploaded", slog.Uint64("to", uint64(to)))
 			return yssd.OK(0), nil
 		}
-		if err := srv.mail.Post(ctx, ss.profile, to, ss.upload); err != nil {
+		up := ss.upload
+		if addr.Box != up.box {
+			log.WarnContext(ctx, "letter addressed in another box than it was uploaded in; keeping the upload's",
+				slog.Uint64("upload_box", uint64(up.box)), slog.Uint64("address_box", uint64(addr.Box)))
+		}
+		if err := srv.mail.Post(ctx, ss.title.Game, up.box, ss.profile, to, up.letter); err != nil {
 			return nil, fmt.Errorf("post letter: %w", err)
 		}
-		log.InfoContext(ctx, "letter sent", append(letterAttrs(ss.upload), slog.Uint64("to", uint64(to)))...)
+		log.InfoContext(ctx, "letter sent", append(ss.letterAttrs(up.box, up.letter), slog.Uint64("to", uint64(to)))...)
 		// The upload stays, in case the DS addresses it to more friends.
 		return yssd.OK(0), nil
 	}
@@ -365,11 +386,16 @@ func handshakeHint(err error) string {
 	return ""
 }
 
-func letterAttrs(b []byte) []any {
+// letterAttrs describes a letter for the log. Only FF3 letters are decoded.
+func (ss *session) letterAttrs(box uint32, b []byte) []any {
+	attrs := []any{slog.Uint64("box", uint64(box)), slog.Int("letter_len", len(b))}
+	if ss.title.Game != title.FF3 {
+		return attrs
+	}
 	l, err := letter.Decode(b)
 	if err != nil {
-		return []any{slog.Int("letter_len", len(b))}
+		return attrs
 	}
 	// Letter text is private; it is not logged.
-	return []any{slog.Uint64("from", uint64(l.SenderID)), slog.Uint64("kind", uint64(l.Kind)), slog.Int("letter_len", len(b))}
+	return append(attrs, slog.Uint64("from", uint64(l.SenderID)), slog.Uint64("kind", uint64(l.Kind)))
 }
