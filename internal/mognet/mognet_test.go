@@ -26,6 +26,7 @@ type fakeMail struct {
 	queues map[uint32][][]byte
 	posts  []post
 	seen   map[uint32]string
+	titles map[uint32]uint32
 }
 
 type post struct {
@@ -34,7 +35,7 @@ type post struct {
 }
 
 func newFakeMail() *fakeMail {
-	return &fakeMail{queues: map[uint32][][]byte{}, seen: map[uint32]string{}}
+	return &fakeMail{queues: map[uint32][][]byte{}, seen: map[uint32]string{}, titles: map[uint32]uint32{}}
 }
 
 func (f *fakeMail) Pending(_ context.Context, id uint32) (int, error) {
@@ -62,10 +63,11 @@ func (f *fakeMail) Post(_ context.Context, from, to uint32, l []byte) error {
 	return nil
 }
 
-func (f *fakeMail) SeePlayer(_ context.Context, id uint32, addr string) error {
+func (f *fakeMail) SeePlayer(_ context.Context, id, titleID uint32, addr string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.seen[id] = addr
+	f.titles[id] = titleID
 	return nil
 }
 
@@ -249,6 +251,29 @@ func TestSessionRules(t *testing.T) {
 		c.roundTrip(login)
 		if got := c.roundTrip(unknown); !bytes.Equal(got, yssd.OK(0)) {
 			t.Errorf("got % x", got)
+		}
+	})
+	t.Run("unknown title id is refused", func(t *testing.T) {
+		mail := newFakeMail()
+		c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+		if got := c.roundTrip(yssd.EncodeLogin(yssd.Login{TitleID: 999, ProfileID: 7, Token: "t"})); !bytes.Equal(got, yssd.Error(0x15)) {
+			t.Errorf("got % x", got)
+		}
+		c.send(check)
+		if _, err := yssd.Read(c.c); !errors.Is(err, io.EOF) {
+			t.Errorf("session still open after refused login: %v", err)
+		}
+	})
+	t.Run("Ring of Fates login is recorded with its title", func(t *testing.T) {
+		mail := newFakeMail()
+		c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+		if got := c.roundTrip(yssd.EncodeLogin(yssd.Login{TitleID: 1015, ProfileID: 7, Token: "t"})); !bytes.Equal(got, yssd.LoginOK(1)) {
+			t.Errorf("got % x", got)
+		}
+		mail.mu.Lock()
+		defer mail.mu.Unlock()
+		if got := mail.titles[7]; got != 1015 {
+			t.Errorf("title %d", got)
 		}
 	})
 	t.Run("refused token", func(t *testing.T) {

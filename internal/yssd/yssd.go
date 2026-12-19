@@ -124,7 +124,7 @@ func (m Message) Field0() (uint32, error) { return word(m.Body, 0) }
 // Login is a decoded 0xD3 (builder 0x21476f4).
 type Login struct {
 	Field0    uint32 // always 0 so far
-	TitleID   uint32 // identifies the game and region: 1004 is FF3 USA
+	TitleID   uint32 // game and region; see package title
 	ProfileID uint32 // the player's GameSpy profile id
 	Token     string // NAS service-location token
 }

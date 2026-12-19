@@ -26,6 +26,7 @@ import (
 
 	"github.com/littlejug7964/mognetgo/internal/letter"
 	"github.com/littlejug7964/mognetgo/internal/proxyproto"
+	"github.com/littlejug7964/mognetgo/internal/title"
 	"github.com/littlejug7964/mognetgo/internal/yssd"
 
 	"github.com/littlejug7964/v3courier/pkg/sslv3"
@@ -43,7 +44,7 @@ type Mail interface {
 
 // Players records logins.
 type Players interface {
-	SeePlayer(ctx context.Context, profileID uint32, addr string) error
+	SeePlayer(ctx context.Context, profileID, titleID uint32, addr string) error
 }
 
 // TokenChecker validates the NAS service token a DS presents at login. It
@@ -157,6 +158,7 @@ type session struct {
 	log      *slog.Logger
 	peer     string
 	profile  uint32
+	title    title.Entry
 	loggedIn bool
 	upload   []byte // uploaded with 0xCD, waiting for 0xD0
 }
@@ -325,6 +327,13 @@ func (ss *session) login(ctx context.Context, m yssd.Message) ([]byte, error) {
 		return nil, fmt.Errorf("login: %w", err)
 	}
 	srv := ss.srv
+	t, ok := title.Lookup(l.TitleID)
+	if !ok {
+		// Mail is kept per game, so a title that isn't known has nowhere
+		// to go.
+		ss.log.WarnContext(ctx, "login refused: unknown title id", slog.Uint64("profile", uint64(l.ProfileID)), slog.Uint64("title_id", uint64(l.TitleID)))
+		return yssd.Error(0x15), nil
+	}
 	if srv.tokens != nil {
 		if err := srv.tokens.CheckToken(ctx, l.ProfileID, l.Token); err != nil {
 			ss.log.WarnContext(ctx, "login refused", slog.Uint64("profile", uint64(l.ProfileID)), slog.Any("err", err))
@@ -333,12 +342,12 @@ func (ss *session) login(ctx context.Context, m yssd.Message) ([]byte, error) {
 			return yssd.Error(0x15), nil
 		}
 	}
-	if err := srv.players.SeePlayer(ctx, l.ProfileID, ss.peer); err != nil {
+	if err := srv.players.SeePlayer(ctx, l.ProfileID, l.TitleID, ss.peer); err != nil {
 		return nil, fmt.Errorf("record login: %w", err)
 	}
-	ss.profile, ss.loggedIn = l.ProfileID, true
-	ss.log = ss.log.With(slog.Uint64("profile", uint64(l.ProfileID)))
-	ss.log.InfoContext(ctx, "login", slog.Uint64("field1", uint64(l.TitleID)))
+	ss.profile, ss.title, ss.loggedIn = l.ProfileID, t, true
+	ss.log = ss.log.With(slog.Uint64("profile", uint64(l.ProfileID)), slog.String("game", string(t.Game)), slog.String("region", t.Region))
+	ss.log.InfoContext(ctx, "login")
 	return yssd.LoginOK(srv.cfg.LoginValue), nil
 }
 

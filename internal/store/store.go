@@ -111,16 +111,17 @@ func New(db *sql.DB) *Store {
 func (s *Store) timestamp() string { return s.now().UTC().Format(timeFormat) }
 
 // SeePlayer records a login.
-func (s *Store) SeePlayer(ctx context.Context, profileID uint32, addr string) error {
+func (s *Store) SeePlayer(ctx context.Context, profileID, titleID uint32, addr string) error {
 	now := s.timestamp()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO players (profile_id, first_seen, last_seen, last_addr, logins)
-		VALUES (?, ?, ?, ?, 1)
+		INSERT INTO players (profile_id, first_seen, last_seen, last_addr, logins, title_id)
+		VALUES (?, ?, ?, ?, 1, ?)
 		ON CONFLICT (profile_id) DO UPDATE SET
 			last_seen = excluded.last_seen,
 			last_addr = excluded.last_addr,
-			logins    = players.logins + 1`,
-		profileID, now, now, addr)
+			logins    = players.logins + 1,
+			title_id  = excluded.title_id`,
+		profileID, now, now, addr, titleID)
 	if err != nil {
 		return fmt.Errorf("upsert player %d: %w", profileID, err)
 	}

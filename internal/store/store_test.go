@@ -115,20 +115,24 @@ func TestHiddenLettersAreNotDelivered(t *testing.T) {
 func TestSeePlayer(t *testing.T) {
 	ctx := context.Background()
 	s := openTest(t)
-	for _, addr := range []string{"1.2.3.4:1", "5.6.7.8:2"} {
-		if err := s.SeePlayer(ctx, 572, addr); err != nil {
+	for _, l := range []struct {
+		title uint32
+		addr  string
+	}{{1004, "1.2.3.4:1"}, {1015, "5.6.7.8:2"}} {
+		if err := s.SeePlayer(ctx, 572, l.title, l.addr); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var (
 		logins int
 		addr   string
+		title  uint32
 	)
-	if err := s.db.QueryRowContext(ctx, `SELECT logins, last_addr FROM players WHERE profile_id = 572`).Scan(&logins, &addr); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT logins, last_addr, title_id FROM players WHERE profile_id = 572`).Scan(&logins, &addr, &title); err != nil {
 		t.Fatal(err)
 	}
-	if logins != 2 || addr != "5.6.7.8:2" {
-		t.Errorf("logins %d addr %q", logins, addr)
+	if logins != 2 || addr != "5.6.7.8:2" || title != 1015 {
+		t.Errorf("logins %d addr %q title %d", logins, addr, title)
 	}
 }
 
