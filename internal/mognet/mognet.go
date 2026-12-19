@@ -174,6 +174,7 @@ type upload struct {
 	box    uint32
 	size   uint32 // declared in 0xCD
 	letter []byte // received so far
+	posted int    // recipients it was sent to
 }
 
 // complete reports whether every declared byte has arrived.
@@ -225,7 +226,7 @@ func (s *Server) session(ctx context.Context, conn net.Conn) {
 	default:
 		ss.log.WarnContext(ctx, "session ended", slog.Any("err", err))
 	}
-	if ss.upload != nil {
+	if ss.upload != nil && ss.upload.posted == 0 {
 		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Bool("complete", ss.upload.complete()), slog.Uint64("profile", uint64(ss.profile)), slog.Uint64("box", uint64(ss.upload.box)))
 	}
 }
@@ -365,6 +366,7 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 		if err := srv.mail.Post(ctx, ss.title.Game, up.box, ss.profile, to, up.letter); err != nil {
 			return nil, fmt.Errorf("post letter: %w", err)
 		}
+		up.posted++
 		log.InfoContext(ctx, "letter sent", append(ss.letterAttrs(up.box, up.letter), slog.Uint64("to", uint64(to)))...)
 		// The upload stays, in case the DS addresses it to more friends.
 		return yssd.OK(0), nil
