@@ -1,5 +1,8 @@
-// Package mognet serves the Final Fantasy III (DS) Mognet backend: login,
-// checking and downloading letters, and sending letters to friends.
+// Package mognet serves the Square Enix DS mail backend used by Final
+// Fantasy III (Mognet) and Final Fantasy Crystal Chronicles: Ring of Fates
+// (MogMail): login, checking and downloading letters, and sending letters to
+// friends. The login's title id says which game a session is; letters stay
+// within their game, in numbered mailboxes.
 //
 // Serve takes any net.Listener. Wrap it with v3courier's sslv3.NewListener to
 // talk to DSes directly; a plain listener serves behind an external SSL
@@ -9,6 +12,7 @@
 // to resolve the player's friend list (GameSpy profile ids) to server values,
 // and 0xD0 names the recipient by one of those values. The server maps each
 // profile id to itself, so the 0xD0 value is the recipient's profile id.
+// Letters longer than 0x400 bytes travel in 0xCF chunks both ways.
 package mognet
 
 import (

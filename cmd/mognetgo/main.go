@@ -1,4 +1,5 @@
-// Command mognetgo runs the Final Fantasy III (DS) Mognet backend. It speaks
+// Command mognetgo runs the mail backend of Final Fantasy III (Mognet) and
+// Ring of Fates (MogMail) for the DS. It speaks
 // SSLv3 to DSes directly, using v3courier's sslv3 package:
 //
 //	mognetgo -cert technet-001.der -key mognet_key.pem -db mognet.db

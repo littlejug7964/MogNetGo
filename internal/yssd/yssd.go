@@ -1,9 +1,10 @@
-// Package yssd encodes and decodes the Final Fantasy III (DS) Mognet
-// backend protocol, named after its magic. Every message, both directions:
+// Package yssd encodes and decodes the Square Enix DS mail protocol used by
+// Final Fantasy III and Ring of Fates, named after its magic. Every message, both directions:
 //
 //	u32 total length (header included) | u32 magic "YSSD" | u32 type | body
 //
-// all little-endian. Addresses in comments are overlay 6 of the US ROM.
+// all little-endian. Addresses in comments are overlay 6 of the US FF3 ROM;
+// Ring of Fates (overlay 34) has the same code.
 package yssd
 
 import (
