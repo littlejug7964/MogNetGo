@@ -54,8 +54,8 @@ func TestGoldenReceiveSession(t *testing.T) {
 		t.Errorf("login %+v", login)
 	}
 	for _, m := range ds[1:] {
-		if f0, err := m.Field0(); err != nil || f0 != 1 {
-			t.Errorf("type %#x field0 %d, %v", m.Type, f0, err)
+		if box, err := m.Box(); err != nil || box != 1 {
+			t.Errorf("type %#x box %d, %v", m.Type, box, err)
 		}
 	}
 
@@ -83,8 +83,8 @@ func TestGoldenSendSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if up.Field0 != 1 || up.Size != 0x100 || len(up.Letter) != 0x100 {
-		t.Errorf("upload field0 %d size %d len %d", up.Field0, up.Size, len(up.Letter))
+	if up.Box != 1 || up.Size != 0x100 || len(up.Letter) != 0x100 {
+		t.Errorf("upload box %d size %d len %d", up.Box, up.Size, len(up.Letter))
 	}
 	ids, err := ParseResolve(ds[2].Body)
 	if err != nil {

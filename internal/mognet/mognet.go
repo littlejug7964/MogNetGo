@@ -298,10 +298,11 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 		return yssd.Resolved(ids), nil
 
 	case yssd.TypeAddress:
-		to, err := yssd.ParseAddress(m.Body)
+		addr, err := yssd.ParseAddress(m.Body)
 		if err != nil {
 			return nil, fmt.Errorf("address: %w", err)
 		}
+		to := addr.Recipient
 		if ss.upload == nil {
 			log.WarnContext(ctx, "letter addressed with nothing uploaded", slog.Uint64("to", uint64(to)))
 			return yssd.OK(0), nil

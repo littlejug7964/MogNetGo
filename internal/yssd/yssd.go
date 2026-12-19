@@ -29,12 +29,12 @@ const (
 	TypeOK    uint32 = 0xC9 // {u32 value}
 	TypeError uint32 = 0xCA // {u32 code}
 
-	TypeGetLetter    uint32 = 0xCC // DS: {u32 1}; reply TypeLetterData
-	TypeUploadLetter uint32 = 0xCD // DS: {u32 1, u32 len, letter[len]}; reply OK{len}
+	TypeGetLetter    uint32 = 0xCC // DS: {u32 box}; reply TypeLetterData
+	TypeUploadLetter uint32 = 0xCD // DS: {u32 box, u32 len, letter[len]}; reply OK{len}
 	TypeLetterData   uint32 = 0xCF // server: {u32 more, u32 len, data[len]}
-	TypeAddress      uint32 = 0xD0 // DS: {u32 1, u32 recipient}; reply OK
-	TypeNextLetter   uint32 = 0xD1 // DS: {u32 1}; reply OK
-	TypeCheckMail    uint32 = 0xD2 // DS: {u32 1}; reply OK{count}
+	TypeAddress      uint32 = 0xD0 // DS: {u32 box, u32 recipient}; reply OK
+	TypeNextLetter   uint32 = 0xD1 // DS: {u32 box}; reply OK
+	TypeCheckMail    uint32 = 0xD2 // DS: {u32 box}; reply OK{count}
 	TypeLogin        uint32 = 0xD3 // DS: {u32 0, u32 f1, u32 profile, token}
 	TypeLoginOK      uint32 = 0xD4 // server: {u32 value}
 	TypeResolve      uint32 = 0xD5 // DS: {u32 n, u32 ids[n]}; reply TypeResolved
@@ -118,8 +118,9 @@ func word(b []byte, i int) (uint32, error) {
 	return binary.LittleEndian.Uint32(b[4*i:]), nil
 }
 
-// Field0 returns the first u32 of the body, which every DS request has.
-func (m Message) Field0() (uint32, error) { return word(m.Body, 0) }
+// Box returns the first u32 of a mail request (0xCC, 0xD1, 0xD2): which
+// mailbox it is about. FF3 only uses box 1.
+func (m Message) Box() (uint32, error) { return word(m.Body, 0) }
 
 // Login is a decoded 0xD3 (builder 0x21476f4).
 type Login struct {
@@ -164,7 +165,7 @@ func EncodeLogin(l Login) []byte {
 
 // Upload is a decoded 0xCD (builder 0x21458fc).
 type Upload struct {
-	Field0 uint32 // always 1 so far
+	Box    uint32 // mailbox; always 1 in FF3
 	Size   uint32 // as declared; the DS only accepts OK{Size} back
 	Letter []byte
 }
@@ -173,7 +174,7 @@ type Upload struct {
 func ParseUpload(body []byte) (Upload, error) {
 	var u Upload
 	var err error
-	if u.Field0, err = word(body, 0); err != nil {
+	if u.Box, err = word(body, 0); err != nil {
 		return u, err
 	}
 	if u.Size, err = word(body, 1); err != nil {
@@ -207,8 +208,24 @@ func ParseResolve(body []byte) ([]uint32, error) {
 	return ids, nil
 }
 
-// ParseAddress decodes 0xD0 and returns the recipient value (from 0xD6).
-func ParseAddress(body []byte) (uint32, error) { return word(body, 1) }
+// Address is a decoded 0xD0.
+type Address struct {
+	Box       uint32 // mailbox, as in the upload
+	Recipient uint32 // a value from 0xD6
+}
+
+// ParseAddress decodes 0xD0.
+func ParseAddress(body []byte) (Address, error) {
+	var a Address
+	var err error
+	if a.Box, err = word(body, 0); err != nil {
+		return a, err
+	}
+	if a.Recipient, err = word(body, 1); err != nil {
+		return a, err
+	}
+	return a, nil
+}
 
 // Replies.
 
