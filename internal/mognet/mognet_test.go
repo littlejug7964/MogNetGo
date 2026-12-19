@@ -509,3 +509,33 @@ func TestChunkedUpload(t *testing.T) {
 		}
 	})
 }
+
+func TestChunkedDownload(t *testing.T) {
+	item := make([]byte, 0x77c)
+	for i := range item {
+		item[i] = byte(i)
+	}
+	mail := newFakeMail()
+	mail.queues[mailbox{title.RoF, 2, 8}] = [][]byte{item}
+	c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+	c.roundTrip(yssd.EncodeLogin(yssd.Login{TitleID: 1016, ProfileID: 8, Token: "t"}))
+	c.send(yssd.Encode(yssd.TypeGetLetter, yssd.Words(2)))
+	var got []byte
+	for {
+		m, err := yssd.Read(c.c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk, err := yssd.ParseChunk(m.Body)
+		if err != nil || m.Type != yssd.TypeLetterData {
+			t.Fatalf("type %#x: %v", m.Type, err)
+		}
+		got = append(got, chunk.Data...)
+		if !chunk.More {
+			break
+		}
+	}
+	if !bytes.Equal(got, item) {
+		t.Errorf("got %d bytes, want the %d-byte item", len(got), len(item))
+	}
+}

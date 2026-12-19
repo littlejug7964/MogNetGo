@@ -196,3 +196,48 @@ func TestParseChunk(t *testing.T) {
 		})
 	}
 }
+
+func TestLetterDataChunks(t *testing.T) {
+	letter := make([]byte, 0x77c)
+	for i := range letter {
+		letter[i] = byte(i)
+	}
+	tests := []struct {
+		name string
+		in   []byte
+		want []Chunk
+	}{
+		{"empty", nil, []Chunk{{Data: []byte{}}}},
+		{"FF3 letter", letter[:0x100], []Chunk{{Data: letter[:0x100]}}},
+		{"exactly one chunk", letter[:0x400], []Chunk{{Data: letter[:0x400]}}},
+		{"Ring of Fates item", letter, []Chunk{{More: true, Data: letter[:0x400]}, {Data: letter[0x400:]}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := bytes.NewReader(LetterData(tt.in))
+			var got []Chunk
+			for r.Len() > 0 {
+				m, err := Read(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if m.Type != TypeLetterData {
+					t.Fatalf("type %#x", m.Type)
+				}
+				c, err := ParseChunk(m.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, c)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("%d chunks, want %d", len(got), len(tt.want))
+			}
+			for i := range got {
+				if got[i].More != tt.want[i].More || !bytes.Equal(got[i].Data, tt.want[i].Data) {
+					t.Errorf("chunk %d: more %v, %d bytes; want more %v, %d bytes", i, got[i].More, len(got[i].Data), tt.want[i].More, len(tt.want[i].Data))
+				}
+			}
+		})
+	}
+}

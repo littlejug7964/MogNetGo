@@ -29,7 +29,7 @@ const (
 	TypeOK    uint32 = 0xC9 // {u32 value}
 	TypeError uint32 = 0xCA // {u32 code}
 
-	TypeGetLetter    uint32 = 0xCC // DS: {u32 box}; reply TypeLetterData
+	TypeGetLetter    uint32 = 0xCC // DS: {u32 box}; reply TypeLetterData chunks
 	TypeUploadLetter uint32 = 0xCD // DS: {u32 box, u32 len, first ≤0x400 bytes}, then 0xCF chunks; reply OK{len} at the end
 	TypeLetterData   uint32 = 0xCF // both ways: {u32 more, u32 len, data[len]}; a letter in chunks
 	TypeAddress      uint32 = 0xD0 // DS: {u32 box, u32 recipient}; reply OK
@@ -269,9 +269,22 @@ func Error(code uint32) []byte { return Encode(TypeError, Words(code)) }
 // LoginOK answers a login. The DS stores value at ctx+0xDEC.
 func LoginOK(value uint32) []byte { return Encode(TypeLoginOK, Words(value)) }
 
-// LetterData sends a whole letter as a single, final chunk.
+// LetterData sends a letter in as many 0xCF messages as it needs, sent back
+// to back. The DS keeps reading chunks until one says no more follow.
 func LetterData(letter []byte) []byte {
-	return Encode(TypeLetterData, append(Words(0, uint32(len(letter))), letter...))
+	var out []byte
+	for {
+		n := min(len(letter), MaxChunkSize)
+		var more uint32
+		if n < len(letter) {
+			more = 1
+		}
+		out = append(out, Encode(TypeLetterData, append(Words(more, uint32(n)), letter[:n]...))...)
+		if more == 0 {
+			return out
+		}
+		letter = letter[n:]
+	}
 }
 
 // Resolved answers a resolve batch; values must match the request 1:1.
