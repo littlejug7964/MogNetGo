@@ -30,7 +30,7 @@ const (
 	TypeError uint32 = 0xCA // {u32 code}
 
 	TypeGetLetter    uint32 = 0xCC // DS: {u32 box}; reply TypeLetterData
-	TypeUploadLetter uint32 = 0xCD // DS: {u32 box, u32 len, letter[len]}; reply OK{len}
+	TypeUploadLetter uint32 = 0xCD // DS: {u32 box, u32 len, first ≤0x400 bytes}, then 0xCF chunks; reply OK{len} at the end
 	TypeLetterData   uint32 = 0xCF // both ways: {u32 more, u32 len, data[len]}; a letter in chunks
 	TypeAddress      uint32 = 0xD0 // DS: {u32 box, u32 recipient}; reply OK
 	TypeNextLetter   uint32 = 0xD1 // DS: {u32 box}; reply OK
@@ -41,10 +41,13 @@ const (
 	TypeResolved     uint32 = 0xD6 // server: {u32 n, u32 values[n]}
 )
 
+// MaxLetterSize bounds the letters the server accepts. The largest seen is
+// a Ring of Fates item of 0x77c bytes.
+const MaxLetterSize = 0x1000
+
 // Limits the DS enforces.
 const (
-	MaxLetterSize   = 0x400 // 0x214595c
-	MaxChunkSize    = 0x400 // data per 0xCD or 0xCF message
+	MaxChunkSize    = 0x400 // data per 0xCD or 0xCF message (0x214595c)
 	MaxTokenLen     = 0x12c // 300 characters; builder copies at most 0x12d with the NUL
 	MaxResolveBatch = 32    // 0x2147df0
 )
@@ -166,9 +169,9 @@ func EncodeLogin(l Login) []byte {
 
 // Upload is a decoded 0xCD (builder 0x21458fc).
 type Upload struct {
-	Box    uint32 // mailbox; always 1 in FF3
-	Size   uint32 // as declared; the DS only accepts OK{Size} back
-	Letter []byte
+	Box   uint32 // mailbox; always 1 in FF3
+	Size  uint32 // of the whole letter; the DS only accepts OK{Size} back
+	First []byte // the first chunk; when shorter than Size, 0xCF chunks follow
 }
 
 // ParseUpload decodes a letter upload.
@@ -184,10 +187,11 @@ func ParseUpload(body []byte) (Upload, error) {
 	if u.Size > MaxLetterSize {
 		return u, fmt.Errorf("yssd: letter of %d bytes", u.Size)
 	}
-	if len(body) < 8+int(u.Size) {
+	n := min(u.Size, MaxChunkSize)
+	if len(body) < 8+int(n) {
 		return u, ErrShortBody
 	}
-	u.Letter = body[8 : 8+u.Size]
+	u.First = body[8 : 8+n]
 	return u, nil
 }
 

@@ -3,6 +3,7 @@ package yssd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -83,8 +84,8 @@ func TestGoldenSendSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if up.Box != 1 || up.Size != 0x100 || len(up.Letter) != 0x100 {
-		t.Errorf("upload box %d size %d len %d", up.Box, up.Size, len(up.Letter))
+	if up.Box != 1 || up.Size != 0x100 || len(up.First) != 0x100 {
+		t.Errorf("upload box %d size %d len %d", up.Box, up.Size, len(up.First))
 	}
 	ids, err := ParseResolve(ds[2].Body)
 	if err != nil {
@@ -145,7 +146,15 @@ func TestParsers(t *testing.T) {
 			_, err := ParseLogin(append(Words(0, 1, 2), bytes.Repeat([]byte{'a'}, 400)...))
 			return err
 		}, false},
-		{"upload too big", func() error { _, err := ParseUpload(Words(1, 0x401)); return err }, false},
+		{"upload too big", func() error { _, err := ParseUpload(Words(1, MaxLetterSize+1)); return err }, false},
+		{"upload in chunks", func() error {
+			u, err := ParseUpload(append(Words(2, 0x77c), make([]byte, 0x400)...))
+			if err == nil && len(u.First) != 0x400 {
+				err = fmt.Errorf("first chunk of %d bytes", len(u.First))
+			}
+			return err
+		}, true},
+		{"upload's first chunk truncated", func() error { _, err := ParseUpload(append(Words(2, 0x77c), make([]byte, 0x3ff)...)); return err }, false},
 		{"upload truncated", func() error { _, err := ParseUpload(append(Words(1, 8), 1, 2)); return err }, false},
 		{"resolve too many", func() error { _, err := ParseResolve(Words(33)); return err }, false},
 		{"resolve truncated", func() error { _, err := ParseResolve(Words(2, 7)); return err }, false},

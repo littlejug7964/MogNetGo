@@ -231,7 +231,7 @@ func TestSendLetter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mail.posts) != 1 || mail.posts[0].from != 572 || mail.posts[0].to != ff3(573) || !bytes.Equal(mail.posts[0].letter, upload.Letter) {
+	if len(mail.posts) != 1 || mail.posts[0].from != 572 || mail.posts[0].to != ff3(573) || !bytes.Equal(mail.posts[0].letter, upload.First) {
 		t.Errorf("posts %+v", mail.posts)
 	}
 	if !bytes.Contains(mail.posts[0].letter, []byte("POOPIE")) {
@@ -440,4 +440,72 @@ func TestMailboxes(t *testing.T) {
 	if got := c.roundTrip(yssd.Encode(yssd.TypeGetLetter, yssd.Words(2))); !bytes.Equal(got, yssd.LetterData(item)) {
 		t.Errorf("get: got % x", got)
 	}
+}
+
+func TestChunkedUpload(t *testing.T) {
+	login := yssd.EncodeLogin(yssd.Login{TitleID: 1015, ProfileID: 7, Token: "t"})
+	item := make([]byte, 0x77c) // a Ring of Fates box 2 item
+	for i := range item {
+		item[i] = byte(i)
+	}
+	first := yssd.Encode(yssd.TypeUploadLetter, append(yssd.Words(2, uint32(len(item))), item[:0x400]...))
+	chunk := func(more uint32, data []byte) []byte {
+		return yssd.Encode(yssd.TypeLetterData, append(yssd.Words(more, uint32(len(data))), data...))
+	}
+
+	t.Run("upload in three parts is posted whole", func(t *testing.T) {
+		mail := newFakeMail()
+		c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+		c.roundTrip(login)
+		// No reply until the last chunk: the DS streams them.
+		c.send(first)
+		c.send(chunk(1, item[0x400:0x600]))
+		if got := c.roundTrip(chunk(0, item[0x600:])); !bytes.Equal(got, yssd.OK(0x77c)) {
+			t.Fatalf("upload reply % x", got)
+		}
+		if got := c.roundTrip(yssd.Encode(yssd.TypeAddress, yssd.Words(2, 8))); !bytes.Equal(got, yssd.OK(0)) {
+			t.Fatalf("address reply % x", got)
+		}
+		mail.mu.Lock()
+		defer mail.mu.Unlock()
+		if len(mail.posts) != 1 || mail.posts[0].to != (mailbox{title.RoF, 2, 8}) || !bytes.Equal(mail.posts[0].letter, item) {
+			t.Errorf("posts: %d, to %+v", len(mail.posts), mail.posts)
+		}
+	})
+
+	bad := []struct {
+		name string
+		reqs [][]byte
+	}{
+		{"chunk without an upload", [][]byte{chunk(0, item[:4])}},
+		{"chunks past the declared size", [][]byte{first, chunk(0, make([]byte, 0x37d))}},
+		{"last chunk too early", [][]byte{first, chunk(0, item[0x400:0x500])}},
+	}
+	for _, tt := range bad {
+		t.Run(tt.name+" ends the session", func(t *testing.T) {
+			c := dial(t, start(t, Config{LoginValue: 1}, newFakeMail(), nil))
+			c.roundTrip(login)
+			for _, r := range tt.reqs {
+				c.send(r)
+			}
+			if _, err := yssd.Read(c.c); !errors.Is(err, io.EOF) {
+				t.Errorf("got %v, want EOF", err)
+			}
+		})
+	}
+
+	t.Run("address before the upload finished is not posted", func(t *testing.T) {
+		mail := newFakeMail()
+		c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+		c.roundTrip(login)
+		c.send(first)
+		if got := c.roundTrip(yssd.Encode(yssd.TypeAddress, yssd.Words(2, 8))); !bytes.Equal(got, yssd.OK(0)) {
+			t.Fatalf("address reply % x", got)
+		}
+		mail.mu.Lock()
+		defer mail.mu.Unlock()
+		if len(mail.posts) != 0 {
+			t.Errorf("posted %d", len(mail.posts))
+		}
+	})
 }

@@ -162,14 +162,18 @@ type session struct {
 	profile  uint32
 	title    title.Entry
 	loggedIn bool
-	upload   *upload // uploaded with 0xCD, waiting for 0xD0
+	upload   *upload // started with 0xCD; posted by 0xD0 once complete
 }
 
-// upload is a letter the DS has sent but not yet addressed.
+// upload is a letter the DS is sending or has sent but not yet addressed.
 type upload struct {
 	box    uint32
-	letter []byte
+	size   uint32 // declared in 0xCD
+	letter []byte // received so far
 }
+
+// complete reports whether every declared byte has arrived.
+func (u *upload) complete() bool { return len(u.letter) == int(u.size) }
 
 func (s *Server) session(ctx context.Context, conn net.Conn) {
 	stop := context.AfterFunc(ctx, func() {
@@ -218,7 +222,7 @@ func (s *Server) session(ctx context.Context, conn net.Conn) {
 		ss.log.WarnContext(ctx, "session ended", slog.Any("err", err))
 	}
 	if ss.upload != nil {
-		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Uint64("profile", uint64(ss.profile)), slog.Uint64("box", uint64(ss.upload.box)))
+		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Bool("complete", ss.upload.complete()), slog.Uint64("profile", uint64(ss.profile)), slog.Uint64("box", uint64(ss.upload.box)))
 	}
 }
 
@@ -301,9 +305,31 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("upload: %w", err)
 		}
-		ss.upload = &upload{box: up.Box, letter: append([]byte(nil), up.Letter...)}
-		log.DebugContext(ctx, "letter uploaded", ss.letterAttrs(up.Box, up.Letter)...)
-		return yssd.OK(up.Size), nil
+		if ss.upload != nil && !ss.upload.complete() {
+			log.WarnContext(ctx, "new upload before the last one finished; dropping it",
+				slog.Int("received", len(ss.upload.letter)), slog.Uint64("size", uint64(ss.upload.size)))
+		}
+		ss.upload = &upload{box: up.Box, size: up.Size, letter: append([]byte(nil), up.First...)}
+		return ss.uploaded(ctx, log)
+
+	case yssd.TypeLetterData:
+		// The rest of an upload. The DS sends every chunk without waiting.
+		chunk, err := yssd.ParseChunk(m.Body)
+		if err != nil {
+			return nil, fmt.Errorf("upload chunk: %w", err)
+		}
+		up := ss.upload
+		if up == nil || up.complete() {
+			return nil, errors.New("upload chunk without an upload in progress")
+		}
+		if len(up.letter)+len(chunk.Data) > int(up.size) {
+			return nil, fmt.Errorf("upload chunks exceed the declared %d bytes", up.size)
+		}
+		up.letter = append(up.letter, chunk.Data...)
+		if !chunk.More && !up.complete() {
+			return nil, fmt.Errorf("upload ended after %d of %d bytes", len(up.letter), up.size)
+		}
+		return ss.uploaded(ctx, log)
 
 	case yssd.TypeResolve:
 		ids, err := yssd.ParseResolve(m.Body)
@@ -324,6 +350,10 @@ func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
 			return yssd.OK(0), nil
 		}
 		up := ss.upload
+		if !up.complete() {
+			log.WarnContext(ctx, "letter addressed before its upload finished", slog.Uint64("to", uint64(to)))
+			return yssd.OK(0), nil
+		}
 		if addr.Box != up.box {
 			log.WarnContext(ctx, "letter addressed in another box than it was uploaded in; keeping the upload's",
 				slog.Uint64("upload_box", uint64(up.box)), slog.Uint64("address_box", uint64(addr.Box)))
@@ -384,6 +414,17 @@ func handshakeHint(err error) string {
 		return "the client offered no RC4 suite; probably not a DS"
 	}
 	return ""
+}
+
+// uploaded answers an upload message: nothing while chunks are still due,
+// then OK with the letter's size.
+func (ss *session) uploaded(ctx context.Context, log *slog.Logger) ([]byte, error) {
+	up := ss.upload
+	if !up.complete() {
+		return nil, nil
+	}
+	log.DebugContext(ctx, "letter uploaded", ss.letterAttrs(up.box, up.letter)...)
+	return yssd.OK(up.size), nil
 }
 
 // letterAttrs describes a letter for the log. Only FF3 letters are decoded.
