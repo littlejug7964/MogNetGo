@@ -1,0 +1,35 @@
+name: mognet
+
+services:
+  mognetgo:
+    build: .
+    image: mognetgo:latest
+    restart: unless-stopped
+    ports:
+      - "54927:54927"
+    volumes:
+      - data:/data
+    secrets:
+      - mognet_cert
+      - mognet_key
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Longer than the server's own 5s shutdown grace for open sessions.
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  data:
+
+secrets:
+  mognet_cert:
+    file: ./secrets/technet-001.der
+  mognet_key:
+    file: ./secrets/mognet_key.pem

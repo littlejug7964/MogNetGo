@@ -1,0 +1,12 @@
+# Keep the build context small, and keys and data out of the image.
+.git
+secrets
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.der
+captures
+/mognetgo
+*.exe

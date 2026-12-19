@@ -39,6 +39,41 @@ run `go work init ./v3courier ./MogNetGo` in their parent folder; keep the
 | `-ack-unknown` | off | answer unknown request types with a generic OK |
 | `-handshake-timeout`, `-idle-timeout`, `-shutdown-grace`, `-log-level`, `-log-format` | | |
 
+## Deploying with Docker
+
+On a server with Docker Engine and the Compose plugin:
+
+```sh
+git clone https://github.com/littlejug7964/mognetgo.git && cd mognetgo
+mkdir secrets
+cp /path/to/genuine_leaf.der secrets/   # Square Enix's technet-001 certificate
+
+# Build the certificate and key with v3courier (no Go install needed)
+docker run --rm -v "$PWD/secrets:/s" -w /s golang:1.26-alpine \
+  go run github.com/littlejug7964/v3courier/cmd/v3courier@v0.1.0 \
+  cert build -genuine genuine_leaf.der -key mognet_key.pem -generate-key -out technet-001.der
+sudo chown 65532:65532 secrets/mognet_key.pem   # the container's user
+
+docker compose up -d --build
+docker compose logs -f
+```
+
+Open TCP port 54927 in the server's firewall. The container runs as a
+non-root user with a read-only filesystem and no capabilities; the key and
+certificate are mounted as Compose secrets, and `secrets/` is ignored by git
+and by the Docker build.
+
+Letters live in the `mognet_data` volume. To back it up:
+
+```sh
+docker compose stop
+docker run --rm -v mognet_data:/data -v "$PWD:/backup" alpine \
+  tar czf /backup/mognet-data.tgz -C /data .
+docker compose start
+```
+
+To update: `git pull && docker compose up -d --build`.
+
 ## Certificate
 
 Final Fantasy III trusts only Square Enix's own root, so the certificate is

@@ -10,6 +10,7 @@
 captures/
 
 # Certificates and keys stay out of the repository
+secrets/
 *.pem
 *.key
 *.der
