@@ -151,6 +151,9 @@ func TestParsers(t *testing.T) {
 		{"resolve truncated", func() error { _, err := ParseResolve(Words(2, 7)); return err }, false},
 		{"resolve ok", func() error { _, err := ParseResolve(Words(2, 7, 8)); return err }, true},
 		{"address short", func() error { _, err := ParseAddress(Words(1)); return err }, false},
+		{"chunk too big", func() error { _, err := ParseChunk(Words(1, 0x401)); return err }, false},
+		{"chunk truncated", func() error { _, err := ParseChunk(append(Words(1, 4), 1, 2)); return err }, false},
+		{"chunk short", func() error { _, err := ParseChunk(Words(1)); return err }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,5 +165,25 @@ func TestParsers(t *testing.T) {
 
 	if got := Resolved([]uint32{573, 572}); !bytes.Equal(got[12:], Words(2, 573, 572)) {
 		t.Errorf("Resolved body % x", got[12:])
+	}
+}
+
+func TestParseChunk(t *testing.T) {
+	tests := []struct {
+		name string
+		body []byte
+		want Chunk
+	}{
+		{"more", append(Words(1, 3), 'a', 'b', 'c'), Chunk{More: true, Data: []byte("abc")}},
+		{"last", append(Words(0, 2), 'd', 'e'), Chunk{Data: []byte("de")}},
+		{"empty", Words(0, 0), Chunk{Data: []byte{}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseChunk(tt.body)
+			if err != nil || got.More != tt.want.More || !bytes.Equal(got.Data, tt.want.Data) {
+				t.Errorf("got %+v, %v; want %+v", got, err, tt.want)
+			}
+		})
 	}
 }

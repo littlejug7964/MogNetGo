@@ -31,7 +31,7 @@ const (
 
 	TypeGetLetter    uint32 = 0xCC // DS: {u32 box}; reply TypeLetterData
 	TypeUploadLetter uint32 = 0xCD // DS: {u32 box, u32 len, letter[len]}; reply OK{len}
-	TypeLetterData   uint32 = 0xCF // server: {u32 more, u32 len, data[len]}
+	TypeLetterData   uint32 = 0xCF // both ways: {u32 more, u32 len, data[len]}; a letter in chunks
 	TypeAddress      uint32 = 0xD0 // DS: {u32 box, u32 recipient}; reply OK
 	TypeNextLetter   uint32 = 0xD1 // DS: {u32 box}; reply OK
 	TypeCheckMail    uint32 = 0xD2 // DS: {u32 box}; reply OK{count}
@@ -44,6 +44,7 @@ const (
 // Limits the DS enforces.
 const (
 	MaxLetterSize   = 0x400 // 0x214595c
+	MaxChunkSize    = 0x400 // data per 0xCD or 0xCF message
 	MaxTokenLen     = 0x12c // 300 characters; builder copies at most 0x12d with the NUL
 	MaxResolveBatch = 32    // 0x2147df0
 )
@@ -188,6 +189,31 @@ func ParseUpload(body []byte) (Upload, error) {
 	}
 	u.Letter = body[8 : 8+u.Size]
 	return u, nil
+}
+
+// Chunk is a decoded 0xCF: part of a letter, after the part in 0xCD.
+type Chunk struct {
+	More bool // more chunks follow
+	Data []byte
+}
+
+// ParseChunk decodes a letter chunk.
+func ParseChunk(body []byte) (Chunk, error) {
+	more, err := word(body, 0)
+	if err != nil {
+		return Chunk{}, err
+	}
+	n, err := word(body, 1)
+	if err != nil {
+		return Chunk{}, err
+	}
+	if n > MaxChunkSize {
+		return Chunk{}, fmt.Errorf("yssd: chunk of %d bytes", n)
+	}
+	if len(body) < 8+int(n) {
+		return Chunk{}, ErrShortBody
+	}
+	return Chunk{More: more != 0, Data: body[8 : 8+n]}, nil
 }
 
 // ParseResolve decodes a 0xD5 batch of GameSpy profile ids (0x2147dc8).
