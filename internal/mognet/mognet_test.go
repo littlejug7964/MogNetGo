@@ -1,0 +1,352 @@
+package mognet
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/littlejug7964/mognetgo/internal/yssd"
+
+	"github.com/littlejug7964/v3courier/pkg/sslv3"
+)
+
+// fakeMail is an in-memory Mail and Players.
+type fakeMail struct {
+	mu     sync.Mutex
+	queues map[uint32][][]byte
+	posts  []post
+	seen   map[uint32]string
+}
+
+type post struct {
+	from, to uint32
+	letter   []byte
+}
+
+func newFakeMail() *fakeMail {
+	return &fakeMail{queues: map[uint32][][]byte{}, seen: map[uint32]string{}}
+}
+
+func (f *fakeMail) Pending(_ context.Context, id uint32) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.queues[id]), nil
+}
+
+func (f *fakeMail) Take(_ context.Context, id uint32) ([]byte, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := f.queues[id]
+	if len(q) == 0 {
+		return nil, false, nil
+	}
+	f.queues[id] = q[1:]
+	return q[0], true, nil
+}
+
+func (f *fakeMail) Post(_ context.Context, from, to uint32, l []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.posts = append(f.posts, post{from, to, append([]byte(nil), l...)})
+	f.queues[to] = append(f.queues[to], append([]byte(nil), l...))
+	return nil
+}
+
+func (f *fakeMail) SeePlayer(_ context.Context, id uint32, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen[id] = addr
+	return nil
+}
+
+type refuseTokens struct{}
+
+func (refuseTokens) CheckToken(context.Context, uint32, string) error {
+	return errors.New("token not issued to this profile")
+}
+
+// start runs a server on a loopback listener and returns its address.
+func start(t *testing.T, cfg Config, mail *fakeMail, tokens TokenChecker) string {
+	t.Helper()
+	return startOn(t, cfg, mail, tokens, nil)
+}
+
+// startOn is start with an SSLv3 listener when tlsCfg is set.
+func startOn(t *testing.T, cfg Config, mail *fakeMail, tokens TokenChecker, tlsCfg *sslv3.Config) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tlsCfg != nil {
+		if ln, err = sslv3.NewListener(ln, tlsCfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := New(cfg, mail, mail, tokens, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	var (
+		wg   sync.WaitGroup
+		err2 error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err2 = srv.Serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+		if err2 != nil {
+			t.Errorf("serve: %v", err2)
+		}
+	})
+	return ln.Addr().String()
+}
+
+type client struct {
+	t *testing.T
+	c net.Conn
+}
+
+func dial(t *testing.T, addr string) *client {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// May already be closed by the server.
+		_ = c.Close()
+	})
+	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return &client{t: t, c: c}
+}
+
+func (c *client) send(b []byte) {
+	c.t.Helper()
+	if _, err := c.c.Write(b); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// roundTrip sends a request and returns the raw reply.
+func (c *client) roundTrip(req []byte) []byte {
+	c.t.Helper()
+	c.send(req)
+	m, err := yssd.Read(c.c)
+	if err != nil {
+		c.t.Fatalf("reply: %v", err)
+	}
+	return yssd.Encode(m.Type, m.Body)
+}
+
+func readCapture(t *testing.T, name string) []yssd.Message {
+	t.Helper()
+	data, err := os.ReadFile("../yssd/testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.NewReader(data)
+	var out []yssd.Message
+	for {
+		m, err := yssd.Read(r)
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m)
+	}
+}
+
+// TestReplayReceiveSession replays a real DS session and requires the same
+// replies the DS accepted, byte for byte.
+func TestReplayReceiveSession(t *testing.T) {
+	requests := readCapture(t, "receive_ds.bin")
+	replies := readCapture(t, "receive_srv.bin")
+	mail := newFakeMail()
+	mail.queues[572] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
+
+	c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+	for i, req := range requests {
+		got := c.roundTrip(yssd.Encode(req.Type, req.Body))
+		want := yssd.Encode(replies[i].Type, replies[i].Body)
+		if !bytes.Equal(got, want) {
+			t.Errorf("reply %d to %#x:\n got % x\nwant % x", i, req.Type, got, want)
+		}
+	}
+	if n, err := mail.Pending(context.Background(), 572); err != nil || n != 0 {
+		t.Errorf("%d letters left, %v", n, err)
+	}
+}
+
+func TestSendLetter(t *testing.T) {
+	requests := readCapture(t, "send_ds.bin") // login(572), upload, resolve{573}
+	mail := newFakeMail()
+	c := dial(t, start(t, Config{LoginValue: 1}, mail, nil))
+
+	steps := []struct {
+		req, want []byte
+	}{
+		{yssd.Encode(requests[0].Type, requests[0].Body), yssd.LoginOK(1)},
+		{yssd.Encode(requests[1].Type, requests[1].Body), yssd.OK(0x100)},
+		{yssd.Encode(requests[2].Type, requests[2].Body), yssd.Resolved([]uint32{573})},
+		{yssd.Encode(yssd.TypeAddress, yssd.Words(1, 573)), yssd.OK(0)},
+	}
+	for i, s := range steps {
+		if got := c.roundTrip(s.req); !bytes.Equal(got, s.want) {
+			t.Errorf("step %d: got % x want % x", i, got, s.want)
+		}
+	}
+	upload, err := yssd.ParseUpload(requests[1].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mail.posts) != 1 || mail.posts[0].from != 572 || mail.posts[0].to != 573 || !bytes.Equal(mail.posts[0].letter, upload.Letter) {
+		t.Errorf("posts %+v", mail.posts)
+	}
+	if !bytes.Contains(mail.posts[0].letter, []byte("POOPIE")) {
+		t.Error("posted letter is not the uploaded one")
+	}
+}
+
+func TestSessionRules(t *testing.T) {
+	login := yssd.EncodeLogin(yssd.Login{Field1: 1004, ProfileID: 7, Token: "t"})
+	check := yssd.Encode(yssd.TypeCheckMail, yssd.Words(1))
+	unknown := yssd.Encode(0xEE, yssd.Words(1))
+
+	t.Run("request before login closes the session", func(t *testing.T) {
+		c := dial(t, start(t, Config{}, newFakeMail(), nil))
+		c.send(check)
+		if _, err := yssd.Read(c.c); !errors.Is(err, io.EOF) {
+			t.Errorf("got %v, want EOF", err)
+		}
+	})
+	t.Run("unknown type gets no reply, session continues", func(t *testing.T) {
+		c := dial(t, start(t, Config{LoginValue: 1}, newFakeMail(), nil))
+		c.roundTrip(login)
+		c.send(unknown)
+		if got := c.roundTrip(check); !bytes.Equal(got, yssd.OK(0)) {
+			t.Errorf("got % x", got)
+		}
+	})
+	t.Run("AckUnknown answers unknown types", func(t *testing.T) {
+		c := dial(t, start(t, Config{LoginValue: 1, AckUnknown: true}, newFakeMail(), nil))
+		c.roundTrip(login)
+		if got := c.roundTrip(unknown); !bytes.Equal(got, yssd.OK(0)) {
+			t.Errorf("got % x", got)
+		}
+	})
+	t.Run("refused token", func(t *testing.T) {
+		c := dial(t, start(t, Config{}, newFakeMail(), refuseTokens{}))
+		if got := c.roundTrip(login); !bytes.Equal(got, yssd.Error(0x15)) {
+			t.Errorf("got % x", got)
+		}
+	})
+	t.Run("MaxPending caps the count", func(t *testing.T) {
+		mail := newFakeMail()
+		for range 9 {
+			mail.queues[7] = append(mail.queues[7], []byte("x"))
+		}
+		c := dial(t, start(t, Config{MaxPending: 5}, mail, nil))
+		c.roundTrip(login)
+		if got := c.roundTrip(check); !bytes.Equal(got, yssd.OK(5)) {
+			t.Errorf("got % x", got)
+		}
+	})
+	t.Run("PROXY header sets the peer", func(t *testing.T) {
+		mail := newFakeMail()
+		c := dial(t, start(t, Config{ProxyProtocol: true}, mail, nil))
+		c.send([]byte("PROXY TCP4 192.168.100.2 10.0.0.5 51838 54927\r\n"))
+		c.roundTrip(login)
+		mail.mu.Lock()
+		defer mail.mu.Unlock()
+		if got := mail.seen[7]; got != "192.168.100.2:51838" {
+			t.Errorf("peer %q", got)
+		}
+	})
+	t.Run("get with nothing queued sends an empty chunk", func(t *testing.T) {
+		c := dial(t, start(t, Config{}, newFakeMail(), nil))
+		c.roundTrip(login)
+		if got := c.roundTrip(yssd.Encode(yssd.TypeGetLetter, yssd.Words(1))); !bytes.Equal(got, yssd.LetterData(nil)) {
+			t.Errorf("got % x", got)
+		}
+	})
+}
+
+// sslClient connects over SSLv3, encrypting to key (as a DS that accepted
+// the certificate would).
+func sslClient(t *testing.T, addr string, key *rsa.PublicKey) (*client, error) {
+	t.Helper()
+	raw, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := sslv3.Client(raw, &sslv3.ClientConfig{PublicKey: func([][]byte) (*rsa.PublicKey, error) { return key, nil }})
+	t.Cleanup(func() {
+		// May already be closed by the server.
+		_ = c.Close()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Handshake(ctx); err != nil {
+		return nil, err
+	}
+	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return &client{t: t, c: c}, nil
+}
+
+func TestOverSSL(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := readCapture(t, "receive_ds.bin")
+	replies := readCapture(t, "receive_srv.bin")
+	mail := newFakeMail()
+	mail.queues[572] = [][]byte{replies[3].Body[8:], replies[5].Body[8:]}
+	addr := startOn(t, Config{LoginValue: 1}, mail, nil, &sslv3.Config{Certificates: [][]byte{[]byte("cert")}, PrivateKey: key})
+
+	t.Run("client with the wrong key is refused", func(t *testing.T) {
+		if _, err := sslClient(t, addr, &other.PublicKey); err == nil {
+			t.Error("handshake succeeded")
+		}
+	})
+	t.Run("captured session replays byte for byte", func(t *testing.T) {
+		c, err := sslClient(t, addr, &key.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, req := range requests {
+			got := c.roundTrip(yssd.Encode(req.Type, req.Body))
+			if want := yssd.Encode(replies[i].Type, replies[i].Body); !bytes.Equal(got, want) {
+				t.Errorf("reply %d to %#x differs", i, req.Type)
+			}
+		}
+	})
+	t.Run("handshake failure gets a hint", func(t *testing.T) {
+		if handshakeHint(fmt.Errorf("wrapped: %w", sslv3.ErrKeysDiffer)) == "" {
+			t.Error("no hint for ErrKeysDiffer")
+		}
+	})
+}

@@ -1,0 +1,365 @@
+// Package mognet serves the Final Fantasy III (DS) Mognet backend: login,
+// checking and downloading letters, and sending letters to friends.
+//
+// Serve takes any net.Listener. Wrap it with v3courier's sslv3.NewListener to
+// talk to DSes directly; a plain listener serves behind an external SSL
+// front end (with Config.ProxyProtocol to keep client addresses).
+//
+// Sending is three requests: 0xCD uploads the letter, 0xD5 asks the server
+// to resolve the player's friend list (GameSpy profile ids) to server values,
+// and 0xD0 names the recipient by one of those values. The server maps each
+// profile id to itself, so the 0xD0 value is the recipient's profile id.
+package mognet
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/littlejug7964/mognetgo/internal/letter"
+	"github.com/littlejug7964/mognetgo/internal/proxyproto"
+	"github.com/littlejug7964/mognetgo/internal/yssd"
+
+	"github.com/littlejug7964/v3courier/pkg/sslv3"
+)
+
+// Mail stores and delivers letters.
+type Mail interface {
+	// Pending counts undelivered letters for a player.
+	Pending(ctx context.Context, profileID uint32) (int, error)
+	// Take returns the oldest undelivered letter and marks it delivered.
+	Take(ctx context.Context, profileID uint32) ([]byte, bool, error)
+	// Post queues a letter.
+	Post(ctx context.Context, from, to uint32, letter []byte) error
+}
+
+// Players records logins.
+type Players interface {
+	SeePlayer(ctx context.Context, profileID uint32, addr string) error
+}
+
+// TokenChecker validates the NAS service token a DS presents at login. It
+// should return an error unless the token was issued to profileID.
+type TokenChecker interface {
+	CheckToken(ctx context.Context, profileID uint32, token string) error
+}
+
+// handshaker is a connection with a handshake to run first, such as
+// *sslv3.Conn.
+type handshaker interface {
+	Handshake(ctx context.Context) error
+}
+
+// Config tunes a server.
+type Config struct {
+	ProxyProtocol    bool          // expect a PROXY v1 header (plaintext listeners behind v3courier)
+	HandshakeTimeout time.Duration // SSL handshake limit; zero: 30 seconds
+	LoginValue       uint32        // value in the 0xD4 reply (meaning unknown; 1 works)
+	IdleTimeout      time.Duration // zero: 2 minutes
+	WriteTimeout     time.Duration // zero: 10 seconds
+	ShutdownGrace    time.Duration // zero: 5 seconds
+	MaxPending       int           // cap on the check-mail count; zero: no cap
+	AckUnknown       bool          // answer unknown request types with a generic OK
+}
+
+// Server is the Mognet backend.
+type Server struct {
+	cfg     Config
+	mail    Mail
+	players Players
+	tokens  TokenChecker // nil: tokens aren't checked
+	log     *slog.Logger
+	nextID  atomic.Uint64
+	warned  sync.Once
+}
+
+// New returns a server. tokens may be nil, in which case the profile id the
+// DS claims is trusted.
+func New(cfg Config, mail Mail, players Players, tokens TokenChecker, log *slog.Logger) *Server {
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 2 * time.Minute
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 10 * time.Second
+	}
+	if cfg.ShutdownGrace <= 0 {
+		cfg.ShutdownGrace = 5 * time.Second
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = 30 * time.Second
+	}
+	return &Server{cfg: cfg, mail: mail, players: players, tokens: tokens, log: log}
+}
+
+// Serve accepts connections on ln until ctx is cancelled, then gives open
+// sessions ShutdownGrace to finish before closing them. It closes ln.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	sessionCtx, cancelSessions := context.WithCancel(context.Background())
+	defer cancelSessions()
+	stopAccept := context.AfterFunc(ctx, func() {
+		// Closing the listener interrupts Accept, which reports it.
+		_ = ln.Close()
+	})
+	defer stopAccept()
+
+	s.warned.Do(func() {
+		if s.tokens == nil {
+			s.log.WarnContext(ctx, "login tokens are not checked: any client can claim any profile id")
+		}
+	})
+	s.log.InfoContext(ctx, "listening", slog.String("addr", ln.Addr().String()))
+
+	var wg sync.WaitGroup
+	var acceptErr error
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() == nil {
+				acceptErr = fmt.Errorf("mognet: accept: %w", err)
+			}
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.session(sessionCtx, conn)
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(s.cfg.ShutdownGrace):
+		s.log.WarnContext(ctx, "closing sessions still open after shutdown grace")
+		cancelSessions()
+		<-done
+	}
+	return acceptErr
+}
+
+// session is one DS connection.
+type session struct {
+	srv      *Server
+	conn     net.Conn
+	r        *bufio.Reader
+	log      *slog.Logger
+	peer     string
+	profile  uint32
+	loggedIn bool
+	upload   []byte // uploaded with 0xCD, waiting for 0xD0
+}
+
+func (s *Server) session(ctx context.Context, conn net.Conn) {
+	stop := context.AfterFunc(ctx, func() {
+		// Shutdown: closing unblocks the session's read.
+		_ = conn.Close()
+	})
+	defer stop()
+	defer func() {
+		// The DS usually disconnects first.
+		_ = conn.Close()
+	}()
+
+	ss := &session{srv: s, conn: conn, r: bufio.NewReader(conn), peer: conn.RemoteAddr().String()}
+	if hs, ok := conn.(handshaker); ok {
+		hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
+		err := hs.Handshake(hctx)
+		cancel()
+		if err != nil {
+			s.log.WarnContext(ctx, "SSL handshake failed", slog.String("peer", ss.peer), slog.Any("err", err), slog.String("hint", handshakeHint(err)))
+			return
+		}
+	}
+	if s.cfg.ProxyProtocol {
+		if err := conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout)); err != nil {
+			s.log.WarnContext(ctx, "set deadline", slog.Any("err", err))
+			return
+		}
+		addr, err := proxyproto.ReadV1(ss.r)
+		if err != nil {
+			s.log.WarnContext(ctx, "bad PROXY header", slog.String("conn", ss.peer), slog.Any("err", err))
+			return
+		}
+		if addr != nil {
+			ss.peer = addr.String()
+		}
+	}
+	ss.log = s.log.With(slog.Uint64("session", s.nextID.Add(1)), slog.String("peer", ss.peer))
+
+	err := ss.loop(ctx)
+	switch {
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
+		ss.log.DebugContext(ctx, "session closed")
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		ss.log.DebugContext(ctx, "session idle, closing")
+	default:
+		ss.log.WarnContext(ctx, "session ended", slog.Any("err", err))
+	}
+	if ss.upload != nil {
+		ss.log.InfoContext(ctx, "letter uploaded but never addressed, dropped", slog.Uint64("profile", uint64(ss.profile)))
+	}
+}
+
+func (ss *session) loop(ctx context.Context) error {
+	for {
+		if err := ss.conn.SetReadDeadline(time.Now().Add(ss.srv.cfg.IdleTimeout)); err != nil {
+			return err
+		}
+		m, err := yssd.Read(ss.r)
+		if err != nil {
+			return err
+		}
+		reply, err := ss.handle(ctx, m)
+		if err != nil {
+			return err
+		}
+		if reply == nil {
+			continue
+		}
+		if err := ss.conn.SetWriteDeadline(time.Now().Add(ss.srv.cfg.WriteTimeout)); err != nil {
+			return err
+		}
+		if _, err := ss.conn.Write(reply); err != nil {
+			return fmt.Errorf("write reply: %w", err)
+		}
+	}
+}
+
+// errNotLoggedIn ends sessions that skip the login.
+var errNotLoggedIn = errors.New("request before login")
+
+// handle answers one request. A nil reply with a nil error sends nothing.
+func (ss *session) handle(ctx context.Context, m yssd.Message) ([]byte, error) {
+	log := ss.log.With(slog.String("type", fmt.Sprintf("%#02x", m.Type)))
+	if m.Type == yssd.TypeLogin {
+		return ss.login(ctx, m)
+	}
+	if !ss.loggedIn {
+		return nil, fmt.Errorf("%w: type %#x", errNotLoggedIn, m.Type)
+	}
+	srv := ss.srv
+
+	switch m.Type {
+	case yssd.TypeCheckMail:
+		n, err := srv.mail.Pending(ctx, ss.profile)
+		if err != nil {
+			return nil, fmt.Errorf("count letters: %w", err)
+		}
+		if srv.cfg.MaxPending > 0 {
+			n = min(n, srv.cfg.MaxPending)
+		}
+		log.DebugContext(ctx, "check mail", slog.Int("waiting", n))
+		return yssd.OK(uint32(n)), nil
+
+	case yssd.TypeNextLetter:
+		return yssd.OK(0), nil
+
+	case yssd.TypeGetLetter:
+		l, ok, err := srv.mail.Take(ctx, ss.profile)
+		if err != nil {
+			return nil, fmt.Errorf("take letter: %w", err)
+		}
+		if !ok {
+			log.InfoContext(ctx, "letter requested but none queued")
+			return yssd.LetterData(nil), nil
+		}
+		log.InfoContext(ctx, "letter delivered", letterAttrs(l)...)
+		return yssd.LetterData(l), nil
+
+	case yssd.TypeUploadLetter:
+		up, err := yssd.ParseUpload(m.Body)
+		if err != nil {
+			return nil, fmt.Errorf("upload: %w", err)
+		}
+		ss.upload = append([]byte(nil), up.Letter...)
+		log.DebugContext(ctx, "letter uploaded", letterAttrs(ss.upload)...)
+		return yssd.OK(up.Size), nil
+
+	case yssd.TypeResolve:
+		ids, err := yssd.ParseResolve(m.Body)
+		if err != nil {
+			return nil, fmt.Errorf("resolve: %w", err)
+		}
+		// Identity mapping: 0 would make the DS show an error (-20).
+		return yssd.Resolved(ids), nil
+
+	case yssd.TypeAddress:
+		to, err := yssd.ParseAddress(m.Body)
+		if err != nil {
+			return nil, fmt.Errorf("address: %w", err)
+		}
+		if ss.upload == nil {
+			log.WarnContext(ctx, "letter addressed with nothing uploaded", slog.Uint64("to", uint64(to)))
+			return yssd.OK(0), nil
+		}
+		if err := srv.mail.Post(ctx, ss.profile, to, ss.upload); err != nil {
+			return nil, fmt.Errorf("post letter: %w", err)
+		}
+		log.InfoContext(ctx, "letter sent", append(letterAttrs(ss.upload), slog.Uint64("to", uint64(to)))...)
+		// The upload stays, in case the DS addresses it to more friends.
+		return yssd.OK(0), nil
+	}
+
+	log.WarnContext(ctx, "unhandled request", slog.Int("body_len", len(m.Body)), slog.String("body", fmt.Sprintf("% x", m.Body[:min(len(m.Body), 64)])))
+	if srv.cfg.AckUnknown {
+		return yssd.OK(0), nil
+	}
+	return nil, nil
+}
+
+func (ss *session) login(ctx context.Context, m yssd.Message) ([]byte, error) {
+	l, err := yssd.ParseLogin(m.Body)
+	if err != nil {
+		return nil, fmt.Errorf("login: %w", err)
+	}
+	srv := ss.srv
+	if srv.tokens != nil {
+		if err := srv.tokens.CheckToken(ctx, l.ProfileID, l.Token); err != nil {
+			ss.log.WarnContext(ctx, "login refused", slog.Uint64("profile", uint64(l.ProfileID)), slog.Any("err", err))
+			// Which 0xCA code shows what on screen isn't known yet; 0x15
+			// takes the DS's fatal-error path (0x2147254).
+			return yssd.Error(0x15), nil
+		}
+	}
+	if err := srv.players.SeePlayer(ctx, l.ProfileID, ss.peer); err != nil {
+		return nil, fmt.Errorf("record login: %w", err)
+	}
+	ss.profile, ss.loggedIn = l.ProfileID, true
+	ss.log = ss.log.With(slog.Uint64("profile", uint64(l.ProfileID)))
+	ss.log.InfoContext(ctx, "login", slog.Uint64("field1", uint64(l.Field1)))
+	return yssd.LoginOK(srv.cfg.LoginValue), nil
+}
+
+// handshakeHint explains the handshake failures seen with DS clients.
+func handshakeHint(err error) string {
+	switch {
+	case errors.Is(err, sslv3.ErrKeysDiffer):
+		return "the DS encrypted to a different key: it probably rejected the certificate, or -key doesn't match it (check with: v3courier cert verify)"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the DS closed the connection during the handshake, which usually means it rejected the certificate"
+	case errors.Is(err, sslv3.ErrNoSharedSuite):
+		return "the client offered no RC4 suite; probably not a DS"
+	}
+	return ""
+}
+
+func letterAttrs(b []byte) []any {
+	l, err := letter.Decode(b)
+	if err != nil {
+		return []any{slog.Int("letter_len", len(b))}
+	}
+	// Letter text is private; it is not logged.
+	return []any{slog.Uint64("from", uint64(l.SenderID)), slog.Uint64("kind", uint64(l.Kind)), slog.Int("letter_len", len(b))}
+}
