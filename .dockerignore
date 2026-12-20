@@ -10,3 +10,4 @@ secrets
 captures
 /mognetgo
 *.exe
+.env

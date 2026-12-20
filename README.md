@@ -84,6 +84,40 @@ docker compose start
 
 To update: `git pull && docker compose up -d --build`.
 
+### Running behind TechnetRouter
+
+Every Square Enix DS title connects to `wf001.wifi.square-enix.com:54927`
+with the same certificate, so one address can serve them all only through
+[TechnetRouter](https://github.com/littlejug7964/technetrouter). It ends the
+SSL session, reads the title id in the login and passes the session to the
+right server. Behind it, this server publishes nothing and doesn't need the
+certificate or key. It listens in plaintext on port 9000 of the shared
+`technet` Docker network, where the router reaches it as `mognetgo:9000`,
+and gets each DS's address from the router's PROXY header.
+
+Start the router first: its stack creates the `technet` network. Then:
+
+```sh
+cp .env.example .env              # then uncomment COMPOSE_FILE in .env
+docker compose up -d --build
+docker network inspect technet    # this server's container should be listed
+```
+
+`.env` adds `compose.router.yaml` to the stack. Without `.env` the server
+runs standalone as above (open port 54927). `docker compose -f compose.yaml -f
+compose.router.yaml up -d` does the same for one command. Compose 2.24.4 or
+newer is needed. On Windows, write `;` between the files instead of `:`.
+Switching from standalone keeps the data volume.
+
+To run a second set beside the first, such as a test router and its
+servers, give each set its own network with `TECHNET_NETWORK` (the same
+name in the router's `.env` and each server's) and its own
+`COMPOSE_PROJECT_NAME`, so containers and volumes stay apart too. Both are
+in `.env.example`.
+
+Never publish port 9000: anyone who could reach it could claim any source
+address in a PROXY header.
+
 ## Certificate
 
 Both games trust only Square Enix's own root, so the certificate is

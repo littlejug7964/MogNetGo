@@ -1,0 +1,26 @@
+# Behind TechnetRouter: add this file to the stack, by setting
+#   COMPOSE_FILE=compose.yaml:compose.router.yaml
+# in .env (see .env.example) or with -f on each command. The server then
+# doesn't publish 54927 or need the certificate and key; it listens in
+# plaintext on :9000 on the router's network (TECHNET_NETWORK, default
+# "technet"), where the router reaches it as mognetgo:9000, and reads the
+# DS's address from the router's PROXY header.
+#
+# Never publish 9000: the PROXY header would let anyone claim any address.
+# Needs Docker Compose 2.24.4 or newer (!reset).
+
+services:
+  mognetgo:
+    ports: !reset []
+    secrets: !reset []
+    networks:
+      - technet
+    command: ["-db", "/data/mognet.db",
+              "-tls-listen", "", "-listen", ":9000", "-proxy-protocol",
+              "-log-format", "json"]
+
+networks:
+  technet:
+    # The router's network; TECHNET_NETWORK must match the router's .env.
+    name: ${TECHNET_NETWORK:-technet}
+    external: true
